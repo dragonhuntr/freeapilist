@@ -1,6 +1,8 @@
-// Offline by default. This utility creates merchant catalog entries only.
+// Offline by default. Provision merchant catalog entries and optionally the app webhook.
 // It has no buyer, subscription, or payment operations.
+import project from "../src/lib/project.json" with { type: "json" }
 import { tierIds, tiers } from "../src/lib/sponsor-config.ts"
+import { readSnapshot } from "../src/lib/sponsor-inventory.ts"
 import { assertPlan } from "../workers/sponsor-webhook/paypal.ts"
 
 const product = { id: "PROD-FREEAPILISTPROMO1", name: "FreeAPIList sponsorships", type: "SERVICE" }
@@ -24,17 +26,70 @@ export function planDefinitions() {
   }))
 }
 
+const events = [
+  "BILLING.SUBSCRIPTION.CREATED",
+  "BILLING.SUBSCRIPTION.ACTIVATED",
+  "BILLING.SUBSCRIPTION.UPDATED",
+  "BILLING.SUBSCRIPTION.CANCELLED",
+  "BILLING.SUBSCRIPTION.SUSPENDED",
+  "BILLING.SUBSCRIPTION.EXPIRED",
+  "BILLING.SUBSCRIPTION.PAYMENT.FAILED",
+  "PAYMENT.SALE.COMPLETED",
+  "PAYMENT.SALE.REFUNDED",
+  "PAYMENT.SALE.REVERSED",
+]
+
+async function listener(env, live, request) {
+  const origin = env.SPONSOR_WORKER_URL
+  const site = env.SITE_ORIGIN || project.site
+  const worker = live ? "freeapilist-sponsors" : "freeapilist-sponsors-sandbox"
+  if (
+    !origin ||
+    !origin.startsWith("https://" + worker + ".") ||
+    !/^https:\/\/[a-z0-9-]+\.[a-z0-9-]+\.workers\.dev$/.test(origin) ||
+    !env.SNAPSHOT_TOKEN ||
+    (site === project.site) !== live
+  )
+    throw Error("Expected a matching Worker and site for this PayPal environment")
+  const state = await readSnapshot(origin, env.SNAPSHOT_TOKEN, request, site)
+  if (state.checkoutEnabled) throw Error("Pause checkout before provisioning a webhook")
+  return origin + "/webhook"
+}
+
+async function registerWebhook(call, url) {
+  const path = "/v1/notifications/webhooks"
+  const { webhooks } = await call(path)
+  if (!Array.isArray(webhooks)) throw Error("Could not inspect PayPal webhooks")
+  // This project uses a dedicated app. Never forward payment events to a second listener.
+  if (webhooks.length > 1 || (webhooks.length && webhooks[0].url !== url))
+    throw Error("Check the existing webhook on the PayPal app")
+  const { id } =
+    webhooks[0] ?? (await call(path, { url, event_types: events.map((name) => ({ name })) }))
+  if (!/^[A-Z0-9]+$/.test(id)) throw Error("Unexpected webhook identifier")
+  const saved = await call(path + "/" + id)
+  const names = saved.event_types?.map((event) => event.name)
+  if (
+    saved.id !== id ||
+    saved.url !== url ||
+    names?.length !== events.length ||
+    !events.every((event) => names.includes(event))
+  )
+    throw Error("Verify the webhook URL and subscription events")
+  return id
+}
+
 export async function provision(args, env, request = fetch) {
   const plans = planDefinitions()
   if (!args.length) return plans
   const live = args.includes("--live")
   if (
     !args.includes("--apply") ||
-    args.some((a) => a !== "--apply" && a !== "--live") ||
+    args.some((a) => !["--apply", "--live", "--webhook"].includes(a)) ||
     env.PAYPAL_ENV !== (live ? "live" : "sandbox")
   )
     throw Error("Explicit PayPal environment and matching --apply flags required")
   if (!env.PAYPAL_CLIENT_ID || !env.PAYPAL_CLIENT_SECRET) throw Error("Missing PayPal credentials")
+  const url = args.includes("--webhook") ? await listener(env, live, request) : null
   const base = live ? "https://api-m.paypal.com" : "https://api-m.sandbox.paypal.com"
   const auth = await request(base + "/v1/oauth2/token", {
     method: "POST",
@@ -67,9 +122,11 @@ export async function provision(args, env, request = fetch) {
       body: body ? JSON.stringify(body) : undefined,
     })
     if (result.status === 404 && path === products + "/" + product.id) return null
-    if (!result.ok) throw Error("PayPal catalog operation failed (HTTP " + result.status + ")")
+    if (!result.ok) throw Error("PayPal provisioning failed (HTTP " + result.status + ")")
     return result.json()
   }
+  const ids = {}
+  if (url) ids.PAYPAL_WEBHOOK_ID = await registerWebhook(call, url)
   const item =
     (await call(products + "/" + product.id)) ??
     (await call(products, product, "freeapilist-product-v1"))
@@ -84,7 +141,6 @@ export async function provision(args, env, request = fetch) {
     if (!response.links?.some((link) => link.rel === "next")) break
     if (page >= 50) throw Error("Review existing plans in PayPal before continuing")
   }
-  const ids = {}
   for (const [i, plan] of plans.entries()) {
     const tier = tierIds[i]
     const matches = existing.filter((p) => p.name === plan.name)
@@ -107,7 +163,7 @@ if (import.meta.main) {
     console.log(JSON.stringify(result, null, 2))
   } catch {
     console.error(
-      "Could not verify all plans. Check the environment, flags, credentials and existing PayPal catalog before retrying.",
+      "Could not verify billing. Check the environment, flags, Worker, credentials and existing PayPal app before retrying.",
     )
     process.exitCode = 1
   }

@@ -117,9 +117,9 @@ try {
   await new Promise((r) => server.listen(0, "127.0.0.1", r))
   const origin = "http://127.0.0.1:" + server.address().port
   let catalog
-  for (const mode of ["paid", "offline", "invalid-origin"]) {
+  for (const mode of ["paid", "offline", "invalid-origin", "wrong-environment"]) {
     calls = 0
-    unavailable = mode !== "paid"
+    unavailable = mode === "offline" || mode === "invalid-origin"
     const child = spawn(process.execPath, [resolve("node_modules/astro/bin/astro.mjs"), "build"], {
       cwd: workspace,
       stdio: ["ignore", "ignore", "inherit"],
@@ -127,6 +127,7 @@ try {
         PATH: process.env.PATH,
         HOME: process.env.HOME,
         ASTRO_TELEMETRY_DISABLED: "1",
+        SITE_ORIGIN: mode === "wrong-environment" ? "https://freeapilist.dev" : env.SITE_ORIGIN,
         SPONSOR_WORKER_URL: mode === "invalid-origin" ? "invalid" : origin,
         SNAPSHOT_TOKEN: token,
       },
@@ -139,20 +140,21 @@ try {
     catalog ??= read("api/v1/apis.json")
     assert.equal(read("api/v1/apis.json"), catalog)
     const count = new Set(JSON.parse(catalog).map((a) => a.category)).size
-    assert.equal(inventory.checkoutEnabled, !unavailable)
+    const disabled = mode !== "paid"
+    assert.equal(inventory.checkoutEnabled, !disabled)
     assert.deepEqual(
       inventory.published,
-      unavailable ? [] : [featured.key, weather.key, sidebar.key].sort(),
+      disabled ? [] : [featured.key, weather.key, sidebar.key].sort(),
     )
     const home = read("index.html")
     const category = read("category/weather/index.html")
-    assert.equal(home.includes(featured.key), !unavailable)
-    assert.equal(home.includes(sidebar.key), !unavailable)
+    assert.equal(home.includes(featured.key), !disabled)
+    assert.equal(home.includes(sidebar.key), !disabled)
     assert(!home.includes(weather.key))
-    assert.equal(category.includes(weather.key), !unavailable)
+    assert.equal(category.includes(weather.key), !disabled)
     assert(!category.includes("/sponsor/book/?tier=category"))
-    assert.equal(read("sponsor/index.html").includes("Check back later"), unavailable)
-    if (!unavailable) {
+    assert.equal(read("sponsor/index.html").includes("Check back later"), disabled)
+    if (!disabled) {
       assert.deepEqual(inventory.available, { featured: 1, category: count - 1, sidebar: 0 })
       assert(home.includes('rel="sponsored noopener"'))
     }

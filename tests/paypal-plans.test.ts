@@ -4,6 +4,18 @@ import { provision, planDefinitions } from "../scripts/paypal-plans.mjs"
 
 type Plan = ReturnType<typeof planDefinitions>[number]
 const env = { PAYPAL_ENV: "sandbox", PAYPAL_CLIENT_ID: "client", PAYPAL_CLIENT_SECRET: "private" }
+const sandbox = {
+  ...env,
+  SPONSOR_WORKER_URL: "https://freeapilist-sponsors-sandbox.example.workers.dev",
+  SITE_ORIGIN: "https://staging.example.com",
+  SNAPSHOT_TOKEN: "snapshot",
+}
+const paused = {
+  bookings: [],
+  checkoutEnabled: false,
+  siteOrigin: sandbox.SITE_ORIGIN,
+  paypalEnvironment: "sandbox",
+}
 test("plan preview is offline and uses the same monthly USD prices as the site", async () => {
   let called = false
   const plans = await provision([], {}, async () => {
@@ -38,16 +50,70 @@ test("plan writes require an explicit matching environment and valid credentials
     /credentials/i,
   )
 })
-test("provisioning can resume without duplicating a product or plans and rejects billing drift", async () => {
+test("webhook setup requires a paused Worker with the matching origin and environment", async () => {
+  const args = ["--apply", "--webhook"]
+  const unexpected = async () => {
+    throw Error("unexpected network")
+  }
+  await assert.rejects(provision(["--webhook"], sandbox, unexpected), /environment/i)
+  await assert.rejects(provision(args, env, unexpected), /matching worker/i)
+  for (const SPONSOR_WORKER_URL of [
+    "https://freeapilist-sponsors.example.workers.dev",
+    sandbox.SPONSOR_WORKER_URL + ".example.org",
+    sandbox.SPONSOR_WORKER_URL + "/extra",
+  ])
+    await assert.rejects(
+      provision(args, { ...sandbox, SPONSOR_WORKER_URL }, unexpected),
+      /matching worker/i,
+    )
+  await assert.rejects(
+    provision([...args, "--live"], { ...sandbox, PAYPAL_ENV: "live" }, unexpected),
+    /matching worker/i,
+  )
+  for (const change of [
+    { siteOrigin: "https://unrelated.example" },
+    { paypalEnvironment: "live" },
+    { checkoutEnabled: true },
+  ]) {
+    await assert.rejects(
+      provision(args, sandbox, async (address) => {
+        assert.equal(address, sandbox.SPONSOR_WORKER_URL + "/snapshot")
+        return Response.json({ ...paused, ...change })
+      }),
+      /mismatch|pause checkout/i,
+    )
+  }
+})
+test("provisioning can resume without duplicating the product, plans or webhook and rejects drift", async () => {
   const plans: (Plan & { id: string })[] = []
+  const webhooks: { id: string; url: string; event_types: { name: string }[] }[] = []
   let product: { id: string } | undefined
   const mock: typeof fetch = async (address, options = {}) => {
     assert.equal(options.redirect, "error")
     const url = new URL(String(address))
-    assert.equal(url.origin, "https://api-m.sandbox.paypal.com")
     const headers = new Headers(options.headers)
+    if (url.origin === sandbox.SPONSOR_WORKER_URL) {
+      assert.equal(url.pathname, "/snapshot")
+      assert.equal(headers.get("Authorization"), "Bearer snapshot")
+      return Response.json(paused)
+    }
+    assert.equal(url.origin, "https://api-m.sandbox.paypal.com")
     if (url.pathname === "/v1/oauth2/token") return Response.json({ access_token: "access" })
     assert.equal(headers.get("Authorization"), "Bearer access")
+    if (url.pathname === "/v1/notifications/webhooks") {
+      if (options.method === "GET") return Response.json({ webhooks })
+      assert.equal(options.method, "POST")
+      assert.equal(webhooks.length, 0)
+      const body = JSON.parse(String(options.body))
+      assert.equal(body.url, sandbox.SPONSOR_WORKER_URL + "/webhook")
+      assert.equal(body.event_types.length, 10)
+      webhooks.push({ ...body, id: "WHID123" })
+      return Response.json(webhooks[0])
+    }
+    if (url.pathname === "/v1/notifications/webhooks/WHID123") {
+      assert.equal(options.method, "GET")
+      return Response.json(webhooks[0])
+    }
     if (options.method === "POST") {
       assert(headers.get("PayPal-Request-Id"))
       const obj = JSON.parse(String(options.body))
@@ -77,6 +143,15 @@ test("provisioning can resume without duplicating a product or plans and rejects
     PAYPAL_PLAN_SIDEBAR: "P-TEST2",
   })
   assert.deepEqual(await provision(["--apply"], env, mock), ids)
+  assert.equal(webhooks.length, 0)
+  const args = ["--apply", "--webhook"]
+  for (let i = 0; i < 2; i++)
+    assert.deepEqual(await provision(args, sandbox, mock), { ...ids, PAYPAL_WEBHOOK_ID: "WHID123" })
+  assert.equal(webhooks.length, 1)
+  webhooks[0].event_types[0] = { name: "*" }
+  await assert.rejects(provision(args, sandbox, mock), /subscription events/i)
+  webhooks[0].url = "https://existing.example.com/webhook"
+  await assert.rejects(provision(args, sandbox, mock), /existing webhook/i)
   assert.equal(plans.length, 3)
   plans[1].billing_cycles[0].pricing_scheme.fixed_price.value = "9.00"
   await assert.rejects(provision(["--apply"], env, mock), /plan/i)
