@@ -56,6 +56,8 @@ function setup(t: import("node:test").TestContext) {
   const dispatches: { action: string; key: string }[] = []
   const api = {
     trusted: true,
+    redirectPath: "",
+    redirectModes: [] as (RequestRedirect | undefined)[],
     verificationBody: "",
     failDispatch: false,
     failCancel: false,
@@ -94,27 +96,38 @@ function setup(t: import("node:test").TestContext) {
     const body =
       typeof init?.body === "string" && init.body.startsWith("{") ? JSON.parse(init.body) : {}
     requests.push(path)
+    const redirect = path === api.redirectPath
+    if (redirect) api.redirectModes.push(init?.redirect)
+    // A redirect can carry a valid-looking payload. Reject it based on status alone.
+    const reply = (value: unknown) =>
+      Response.json(
+        value,
+        redirect
+          ? { status: 307, headers: { Location: "https://other.test/redirected" } }
+          : undefined,
+      )
     if (u.origin === origin && path === "/api/v1/apis.json")
-      return Response.json([
+      return reply([
         { slug: "forecast", category: "weather", docs: api.docs },
         { slug: "meteo", category: "weather", docs: "https://alt.test/" },
       ])
     if (u.hostname === "api.github.com") {
       assert.equal(body.event_type, "sponsor_update")
       assert.deepEqual(Object.keys(body.client_payload).sort(), ["action", "key"])
+      if (redirect) return reply({})
       if (api.failDispatch) return new Response(null, { status: 503 })
       dispatches.push(body.client_payload)
       return new Response(null, { status: 204 })
     }
     assert.equal(u.origin, "https://api-m.sandbox.paypal.com")
-    if (path === "/v1/oauth2/token") return Response.json({ access_token: "verified" })
+    if (path === "/v1/oauth2/token") return reply({ access_token: "verified" })
     if (path === "/v1/notifications/verify-webhook-signature") {
       assert.equal(body.webhook_id, "webhook")
       api.verificationBody = String(init?.body)
       return Response.json({ verification_status: api.trusted ? "SUCCESS" : "FAILURE" })
     }
     if (path.startsWith("/v1/billing/plans/")) {
-      return Response.json({
+      return reply({
         id: path.split("/").at(-1),
         status: "ACTIVE",
         payment_preferences: { auto_bill_outstanding: false, payment_failure_threshold: 1 },
@@ -298,6 +311,35 @@ test("checkout requires an eligible catalog entry and exact monthly plan, and tr
   assert.equal((await call("/checkout", inputs)).status, 503)
   assert.equal((await call("/snapshot")).status, 401)
   assert.equal((await call("/reconcile", {}, snapshot)).status, 401)
+})
+
+test("checkout refuses redirects from the catalog, PayPal OAuth and PayPal API", async (t) => {
+  const { api, call, requests } = setup(t)
+  const steps = ["/api/v1/apis.json", "/v1/oauth2/token", "/v1/billing/plans/P-ONE"]
+  for (const [index, path] of steps.entries()) {
+    api.redirectPath = path
+    assert.equal((await call("/checkout", inputs)).status, 503)
+    assert.deepEqual(requests.splice(0), steps.slice(0, index + 1))
+    assert.deepEqual(api.redirectModes.splice(0), ["manual"])
+  }
+})
+
+test("redirected GitHub dispatches retry at the original destination only", async (t) => {
+  const { api, checkout, pay, event, requests, dispatches, env } = setup(t)
+  const { id } = await checkout()
+  pay(id)
+  const path = "/repos/test/project/dispatches"
+  api.redirectPath = path
+  assert.equal((await event(id)).status, 200)
+  assert.deepEqual(api.redirectModes, ["manual", "manual"])
+  assert.equal(dispatches.length, 0)
+  api.redirectPath = ""
+  const later = Date.now() + 180000
+  t.mock.method(Date, "now", () => later)
+  await worker.scheduled({}, env)
+  assert.deepEqual(dispatches.map((job) => job.action).sort(), ["rebuild", "review"])
+  assert.equal(requests.filter((p) => p === path).length, 4)
+  assert.equal(requests.includes("/redirected"), false)
 })
 
 test("checkout requires matching website and PayPal environments before any network call", async (t) => {

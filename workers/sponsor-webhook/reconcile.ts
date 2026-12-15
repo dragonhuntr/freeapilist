@@ -22,7 +22,7 @@ import { exact, type PayPal, type Subscription, type Transaction, type Webhook }
 
 export async function loadCatalog(env: Environment) {
   const res = await fetch(env.SITE_ORIGIN + "/api/v1/apis.json", {
-    redirect: "error",
+    redirect: "manual",
     signal: AbortSignal.timeout(8000),
   })
   if (!res.ok) throw Error("Catalog unavailable")
@@ -215,7 +215,7 @@ async function dispatch(env: Environment, job: Job) {
     "https://api.github.com/repos/" + env.GITHUB_REPOSITORY + "/dispatches",
     {
       method: "POST",
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(8000),
       headers: {
         Authorization: "Bearer " + env.GITHUB_TOKEN,

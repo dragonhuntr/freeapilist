@@ -16,6 +16,11 @@ const paused = {
   siteOrigin: sandbox.SITE_ORIGIN,
   paypalEnvironment: "sandbox",
 }
+const service = {
+  name: "FreeAPIList sponsorships",
+  type: "SERVICE",
+  id: "PROD-6XB24663H4094933M",
+}
 test("plan preview is offline and uses the same monthly USD prices as the site", async () => {
   let called = false
   const plans = await provision([], {}, async () => {
@@ -29,6 +34,7 @@ test("plan preview is offline and uses the same monthly USD prices as the site",
     ["1.00", "5.00", "10.00"],
   )
   for (const p of plans) {
+    assert(!Object.hasOwn(p, "product_id"))
     assert.equal(p.billing_cycles.length, 1)
     assert.equal(p.billing_cycles[0].total_cycles, 0)
     assert.deepEqual(p.billing_cycles[0].frequency, { interval_unit: "MONTH", interval_count: 1 })
@@ -87,7 +93,8 @@ test("webhook setup requires a paused Worker with the matching origin and enviro
 test("provisioning can resume without duplicating the product, plans or webhook and rejects drift", async () => {
   const plans: (Plan & { id: string })[] = []
   const webhooks: { id: string; url: string; event_types: { name: string }[] }[] = []
-  let product: { id: string } | undefined
+  let product: typeof service | undefined
+  let reads = 0
   const mock: typeof fetch = async (address, options = {}) => {
     assert.equal(options.redirect, "error")
     const url = new URL(String(address))
@@ -119,8 +126,10 @@ test("provisioning can resume without duplicating the product, plans or webhook 
       const obj = JSON.parse(String(options.body))
       if (url.pathname === "/v1/catalogs/products") {
         assert.equal(product, undefined)
-        product = obj
-        return Response.json(obj)
+        assert.equal(headers.get("PayPal-Request-Id"), "freeapilist-product-v2")
+        assert.deepEqual(obj, { name: service.name, type: service.type })
+        product = service
+        return Response.json({ id: service.id })
       }
       assert.equal(url.pathname, "/v1/billing/plans")
       assert.equal(obj.product_id, product?.id)
@@ -128,8 +137,21 @@ test("provisioning can resume without duplicating the product, plans or webhook 
       plans.push(record)
       return Response.json(record)
     }
-    if (url.pathname.startsWith("/v1/catalogs/products/"))
-      return product ? Response.json(product) : new Response(null, { status: 404 })
+    if (url.pathname === "/v1/catalogs/products") {
+      const page = url.searchParams.get("page")
+      if (page === "1")
+        return Response.json({
+          products: [{ name: service.name + " archived", id: "PROD-8XB24663H4094933M" }],
+          links: [{ rel: "next" }],
+        })
+      assert.equal(page, "2")
+      return Response.json({ products: product ? [{ id: product.id, name: product.name }] : [] })
+    }
+    if (url.pathname === "/v1/catalogs/products/" + service.id) {
+      assert(product)
+      reads++
+      return Response.json(product)
+    }
     if (url.pathname === "/v1/billing/plans") {
       assert.equal(url.searchParams.get("product_id"), product?.id)
       return Response.json({ plans })
@@ -143,6 +165,7 @@ test("provisioning can resume without duplicating the product, plans or webhook 
     PAYPAL_PLAN_SIDEBAR: "P-TEST2",
   })
   assert.deepEqual(await provision(["--apply"], env, mock), ids)
+  assert.equal(reads, 2)
   assert.equal(webhooks.length, 0)
   const args = ["--apply", "--webhook"]
   for (let i = 0; i < 2; i++)
@@ -155,4 +178,43 @@ test("provisioning can resume without duplicating the product, plans or webhook 
   assert.equal(plans.length, 3)
   plans[1].billing_cycles[0].pricing_scheme.fixed_price.value = "9.00"
   await assert.rejects(provision(["--apply"], env, mock), /plan/i)
+})
+
+test("ambiguous or unverified products cannot create plans", async () => {
+  const other = { ...service, id: "PROD-8XB24663H4094933M" }
+  const products = "/v1/catalogs/products"
+  for (const scenario of [
+    { first: [service], second: [other], error: /multiple/i },
+    { first: [], total: 1, error: /incomplete/i },
+    { first: [{ ...service, id: "PROD-bad/path" }], error: /identifier/i },
+    { first: [service], saved: { ...service, type: "PHYSICAL" }, error: /unexpected.*product/i },
+    { first: [service], saved: { ...service, name: "Other" }, error: /unexpected.*product/i },
+    { first: [service], saved: other, error: /unexpected.*product/i },
+    { first: [], created: { id: "invalid" }, error: /identifier/i },
+    {
+      first: [],
+      created: service,
+      saved: { ...service, type: "DIGITAL" },
+      error: /unexpected.*product/i,
+    },
+  ]) {
+    const mock: typeof fetch = async (address, options = {}) => {
+      const url = new URL(String(address))
+      if (url.pathname === "/v1/oauth2/token") return Response.json({ access_token: "access" })
+      if (url.pathname === products && options.method === "GET") {
+        if (url.searchParams.get("page") === "2")
+          return Response.json({ products: scenario.second })
+        return Response.json({
+          products: scenario.first,
+          total_items: scenario.total,
+          links: scenario.second ? [{ rel: "next" }] : [],
+        })
+      }
+      if (url.pathname === products && scenario.created) return Response.json(scenario.created)
+      if (url.pathname === products + "/" + service.id && scenario.saved)
+        return Response.json(scenario.saved)
+      assert.fail("Unexpected catalog or billing request")
+    }
+    await assert.rejects(provision(["--apply"], env, mock), scenario.error)
+  }
 })

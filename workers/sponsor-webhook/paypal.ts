@@ -132,7 +132,7 @@ export function paypal(env: Environment, notification?: { event: Webhook; raw: s
     if (!env.PAYPAL_CLIENT_ID || !env.PAYPAL_CLIENT_SECRET) throw Error("Missing credentials")
     const response = await fetch(base + "/v1/oauth2/token", {
       method: "POST",
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(8000),
       headers: {
         Authorization: "Basic " + btoa(env.PAYPAL_CLIENT_ID + ":" + env.PAYPAL_CLIENT_SECRET),
@@ -149,7 +149,7 @@ export function paypal(env: Environment, notification?: { event: Webhook; raw: s
     token ??= authenticate()
     const res = await fetch(base + path, {
       method: body ? "POST" : "GET",
-      redirect: "error",
+      redirect: "manual",
       signal: AbortSignal.timeout(10000),
       headers: {
         Authorization: "Bearer " + (await token),
