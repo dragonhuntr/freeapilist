@@ -108,6 +108,7 @@ try {
     "Staticfile",
     "tsconfig.json",
     "scripts/audit.mjs",
+    "scripts/indexnow-pages.mjs",
     "scripts/review-policy.mjs",
     "scripts/stage.py",
   ])
