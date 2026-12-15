@@ -1,7 +1,7 @@
 // Exercise the real Worker snapshot and static build together without a network account.
 // Isolate the editorial fixture so this check never edits the production approval file.
 import assert from "node:assert/strict"
-import { spawn } from "node:child_process"
+import { execFileSync, spawn } from "node:child_process"
 import { randomUUID } from "node:crypto"
 import {
   cpSync,
@@ -105,8 +105,11 @@ try {
     "public",
     "astro.config.mjs",
     "package.json",
+    "Staticfile",
     "tsconfig.json",
+    "scripts/audit.mjs",
     "scripts/review-policy.mjs",
+    "scripts/stage.py",
   ])
     cpSync(path, join(workspace, path), { recursive: true })
   symlinkSync(resolve("node_modules"), join(workspace, "node_modules"), "junction")
@@ -156,7 +159,21 @@ try {
     assert.equal(read("sponsor/index.html").includes("Check back later"), disabled)
     if (!disabled) {
       assert.deepEqual(inventory.available, { featured: 1, category: count - 1, sidebar: 0 })
-      assert(home.includes('rel="sponsored noopener"'))
+      // Browsers keep the first rel attribute, even if a later one contains noopener.
+      for (const [page, booking] of [
+        [home, featured],
+        [home, sidebar],
+        [category, weather],
+      ]) {
+        const link = page
+          .match(/<a\s[^>]*>/g)
+          .find((tag) => tag.includes('href="' + booking.docs + '"') && tag.includes("sponsored"))
+        assert.deepEqual(link?.match(/\srel="[^"]*"/g), [' rel="sponsored noopener"'], booking.tier)
+      }
+      execFileSync(process.execPath, ["scripts/audit.mjs"], {
+        cwd: workspace,
+        env: { SNAPSHOT_TOKEN: token },
+      })
     }
     for (const file of readdirSync(output, { recursive: true })) {
       if (!statSync(join(output, file)).isFile()) continue
